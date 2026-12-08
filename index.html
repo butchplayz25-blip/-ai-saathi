@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<title>मेरा AI साथी</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --me:#2563eb; --text:#e2e8f0; --muted:#94a3b8; --ok:#22c55e; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font-family:system-ui, "Noto Sans Devanagari", sans-serif; }
+  body { display:flex; flex-direction:column; }
+  header { padding:12px 16px; background:var(--card); display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  h1 { font-size:18px; margin:0; flex:1 1 100%; }
+  select, button, textarea { font:inherit; border-radius:10px; border:1px solid #334155;
+    background:#0b1222; color:var(--text); padding:10px; }
+  select { flex:1; min-width:0; }
+  button { background:var(--me); border:none; color:#fff; cursor:pointer; }
+  button.ghost { background:#334155; }
+  button:disabled, textarea:disabled { opacity:.5; }
+  #status { padding:8px 16px; font-size:13px; color:var(--muted); min-height:20px; }
+  progress { width:calc(100% - 32px); margin:0 16px 8px; height:8px; }
+  main { flex:1; overflow-y:auto; padding:8px 16px 16px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:85%; padding:10px 14px; border-radius:16px; white-space:pre-wrap; line-height:1.5; word-wrap:break-word; }
+  .user { align-self:flex-end; background:var(--me); border-bottom-right-radius:4px; }
+  .bot { align-self:flex-start; background:var(--card); border-bottom-left-radius:4px; }
+  form { display:flex; gap:8px; padding:10px 16px calc(10px + env(safe-area-inset-bottom)); background:var(--card); }
+  textarea { flex:1; resize:none; max-height:120px; }
+  .badge { font-size:12px; color:var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>मेरा AI साथी <span id="offline" class="badge"></span></h1>
+  <select id="model">
+    <option value="llama">Llama 3.2 1B — तेज़ (~0.9 GB)</option>
+    <option value="gemma">Gemma 2 2B — बेहतर हिंदी, धीमा (~1.9 GB)</option>
+  </select>
+  <button id="load">शुरू करें</button>
+  <button id="reset" class="ghost" disabled>नई बातचीत</button>
+</header>
+<div id="status">मॉडल चुनें और "शुरू करें" दबाएँ।</div>
+<progress id="bar" max="1" value="0" hidden></progress>
+<main id="chat"></main>
+<form id="form">
+  <textarea id="input" rows="1" placeholder="यहाँ लिखें..." disabled></textarea>
+  <button id="send" disabled>भेजें</button>
+</form>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const statusEl = $("status"), bar = $("bar"), chat = $("chat"), input = $("input"),
+      sendBtn = $("send"), loadBtn = $("load"), resetBtn = $("reset"), modelSel = $("model");
+
+const MODELS = {
+  llama: { f16: "Llama-3.2-1B-Instruct-q4f16_1-MLC", f32: "Llama-3.2-1B-Instruct-q4f32_1-MLC", system: true },
+  gemma: { f16: "gemma-2-2b-it-q4f16_1-MLC",         f32: "gemma-2-2b-it-q4f32_1-MLC",         system: false }
+};
+const SYSTEM = "तुम एक मददगार और दोस्ताना सहायक हो। हमेशा सरल हिंदी (देवनागरी) में छोटे और साफ़ जवाब दो।";
+
+let webllm = null, engine = null, history = [], busy = false, modelKey = "llama";
+
+function setStatus(t) { statusEl.textContent = t; }
+function addMsg(text, who) {
+  const d = document.createElement("div");
+  d.className = "msg " + who; d.textContent = text;
+  chat.appendChild(d); chat.scrollTop = chat.scrollHeight; return d;
+}
+function updateOnline() { $("offline").textContent = navigator.onLine ? "" : "● ऑफलाइन"; }
+addEventListener("online", updateOnline); addEventListener("offline", updateOnline); updateOnline();
+
+try { const saved = localStorage.getItem("model"); if (saved && MODELS[saved]) modelSel.value = saved; } catch (e) {}
+
+async function pickModelId(key) {
+  if (!navigator.gpu) throw new Error("NO_WEBGPU");
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error("NO_WEBGPU");
+  return adapter.features.has("shader-f16") ? MODELS[key].f16 : MODELS[key].f32;
+}
+
+loadBtn.onclick = async () => {
+  loadBtn.disabled = true; modelSel.disabled = true;
+  modelKey = modelSel.value;
+  try { localStorage.setItem("model", modelKey); } catch (e) {}
+  try {
+    setStatus("तैयारी हो रही है...");
+    if (!webllm) webllm = await import("https://esm.run/@mlc-ai/web-llm");
+    const id = await pickModelId(modelKey);
+    const cached = await webllm.hasModelInCache(id).catch(() => false);
+    if (!cached && !navigator.onLine) throw new Error("NEED_NET");
+    setStatus(cached ? "फोन में सेव मॉडल खोल रहे हैं..." : "पहली बार मॉडल डाउनलोड हो रहा है (Wi-Fi रखें)...");
+    bar.hidden = false;
+    engine = await webllm.CreateMLCEngine(id, {
+      initProgressCallback: r => { bar.value = r.progress || 0; setStatus(r.text); }
+    });
+    bar.hidden = true;
+    setStatus("तैयार! अब यह बिना इंटरनेट के भी चलेगा।");
+    input.disabled = false; sendBtn.disabled = false; resetBtn.disabled = false;
+    loadBtn.textContent = "लोड हो गया";
+    if (!chat.children.length) addMsg("नमस्ते! मैं आपकी क्या मदद कर सकता हूँ?", "bot");
+    input.focus();
+  } catch (err) {
+    bar.hidden = true; loadBtn.disabled = false; modelSel.disabled = false;
+    const m = String(err && err.message || err);
+    if (m === "NO_WEBGPU") setStatus("इस फोन/ब्राउज़र में WebGPU नहीं मिला। Chrome को Play Store से अपडेट करके फिर कोशिश करें।");
+    else if (m === "NEED_NET") setStatus("पहली बार मॉडल डाउनलोड करने के लिए इंटरनेट चाहिए।");
+    else if (/memory|OOM|Device was lost/i.test(m)) setStatus("फोन की मेमोरी कम पड़ गई। बाकी ऐप्स बंद करें या Llama 1B चुनें।");
+    else setStatus("गड़बड़ी: " + m);
+  }
+};
+
+function buildMessages() {
+  const recent = history.slice(-10);
+  if (MODELS[modelKey].system) return [{ role: "system", content: SYSTEM }, ...recent];
+  const copy = recent.map(x => ({ ...x }));
+  if (copy.length && copy[0].role === "user") copy[0].content = SYSTEM + "\n\n" + copy[0].content;
+  else if (copy.length && copy[0].role === "assistant") copy.shift();
+  return copy;
+}
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  if (busy) { engine && engine.interruptGenerate(); return; }
+  const text = input.value.trim();
+  if (!text || !engine) return;
+  input.value = ""; input.style.height = "";
+  addMsg(text, "user");
+  history.push({ role: "user", content: text });
+  busy = true; sendBtn.textContent = "रोकें";
+  const bubble = addMsg("...", "bot");
+  let reply = "";
+  try {
+    const stream = await engine.chat.completions.create({
+      messages: buildMessages(), stream: true, temperature: 0.7, max_tokens: 512
+    });
+    for await (const chunk of stream) {
+      reply += chunk.choices[0]?.delta?.content || "";
+      bubble.textContent = reply; chat.scrollTop = chat.scrollHeight;
+    }
+  } catch (err) {
+    reply = reply || "माफ़ कीजिए, जवाब बनाने में दिक्कत हुई।";
+    bubble.textContent = reply;
+  }
+  history.push({ role: "assistant", content: reply });
+  busy = false; sendBtn.textContent = "भेजें";
+};
+
+resetBtn.onclick = async () => {
+  history = []; chat.innerHTML = "";
+  try { await engine.resetChat(); } catch (e) {}
+  addMsg("नई बातचीत शुरू! पूछिए।", "bot");
+};
+
+input.addEventListener("input", () => {
+  input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 120) + "px";
+});
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+</body>
+</html>
